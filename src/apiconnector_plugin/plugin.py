@@ -1,0 +1,577 @@
+"""Forward standard OpenAI Chat / Responses and Anthropic Messages upstreams."""
+
+from __future__ import annotations
+
+import json
+import uuid
+from collections.abc import AsyncIterator
+from typing import Any
+from urllib.parse import urljoin
+
+from kanadroute_sdk import (
+    AccountContext,
+    AuthFlowPollResult,
+    AuthFlowSession,
+    AuthFlowSpec,
+    BuiltinPagePayload,
+    BuiltinPageSpec,
+    CanonicalChatRequest,
+    FieldHint,
+    HttpClientProfile,
+    ImportedAccountBundle,
+    ModelDescriptor,
+    PluginManifest,
+    PluginUISchema,
+    PreparedRequest,
+    ProviderPlugin,
+    SettingsSectionSpec,
+    StreamEvent,
+    StreamEventKind,
+    UpstreamError,
+    UpstreamErrorKind,
+    UsageData,
+)
+from pydantic import BaseModel
+
+from .config import APIConnectorConfig
+from .usage import parse_peer_usage
+
+_PROTOCOLS = {"openai_chat", "openai_responses", "anthropic"}
+
+
+def _join(base: str, path: str) -> str:
+    root = (base or "").rstrip("/") + "/"
+    return urljoin(root, path.lstrip("/"))
+
+
+def _protocol_of(account: AccountContext, cfg: APIConnectorConfig) -> str:
+    raw = str(account.secrets.get("protocol") or account.state.get("protocol") or cfg.default_protocol)
+    return raw if raw in _PROTOCOLS else "openai_chat"
+
+
+def _base_of(account: AccountContext, cfg: APIConnectorConfig) -> str:
+    return str(account.secrets.get("base_url") or cfg.default_base_url).rstrip("/")
+
+
+def _api_key(account: AccountContext) -> str:
+    return str(account.secrets.get("api_key") or account.secrets.get("token") or "")
+
+
+def _headers(account: AccountContext, protocol: str, *, stream: bool) -> dict[str, str]:
+    key = _api_key(account)
+    headers = {"Content-Type": "application/json", "Accept": "text/event-stream" if stream else "application/json"}
+    if protocol == "anthropic":
+        headers["x-api-key"] = key
+        headers["anthropic-version"] = str(account.secrets.get("anthropic_version") or "2023-06-01")
+        headers["Authorization"] = f"Bearer {key}"
+    else:
+        headers["Authorization"] = f"Bearer {key}"
+    return headers
+
+
+def _canonical_to_chat(req: CanonicalChatRequest) -> dict[str, Any]:
+    body: dict[str, Any] = {
+        "model": req.model,
+        "messages": req.messages,
+        "stream": True,
+        "stream_options": {"include_usage": True},
+    }
+    for key in (
+        "tools",
+        "tool_choice",
+        "temperature",
+        "top_p",
+        "max_tokens",
+        "max_completion_tokens",
+        "presence_penalty",
+        "frequency_penalty",
+        "stop",
+        "n",
+        "reasoning_effort",
+    ):
+        val = getattr(req, key, None)
+        if val is not None:
+            body[key] = val
+    if isinstance(req.extra_body, dict):
+        body.update(req.extra_body)
+    return body
+
+
+def _canonical_to_responses(req: CanonicalChatRequest) -> dict[str, Any]:
+    items: list[dict[str, Any]] = []
+    instructions = None
+    for msg in req.messages:
+        role = str(msg.get("role") or "user")
+        if role == "system" and instructions is None:
+            instructions = msg.get("content")
+            continue
+        if role == "tool":
+            items.append(
+                {
+                    "type": "function_call_output",
+                    "call_id": msg.get("tool_call_id") or "",
+                    "output": msg.get("content") or "",
+                }
+            )
+            continue
+        if msg.get("tool_calls"):
+            for tc in msg.get("tool_calls") or []:
+                fn = tc.get("function") or {}
+                items.append(
+                    {
+                        "type": "function_call",
+                        "call_id": tc.get("id") or "",
+                        "name": fn.get("name") or "",
+                        "arguments": fn.get("arguments") or "",
+                    }
+                )
+            continue
+        items.append({"role": role, "content": msg.get("content") or ""})
+    body: dict[str, Any] = {"model": req.model, "input": items, "stream": True}
+    if instructions:
+        body["instructions"] = instructions
+    if req.tools:
+        converted = []
+        for t in req.tools:
+            if t.get("type") == "function" and isinstance(t.get("function"), dict):
+                fn = t["function"]
+                converted.append(
+                    {
+                        "type": "function",
+                        "name": fn.get("name"),
+                        "description": fn.get("description"),
+                        "parameters": fn.get("parameters") or {"type": "object", "properties": {}},
+                    }
+                )
+            else:
+                converted.append(t)
+        body["tools"] = converted
+    if req.tool_choice is not None:
+        body["tool_choice"] = req.tool_choice
+    if req.temperature is not None:
+        body["temperature"] = req.temperature
+    if req.top_p is not None:
+        body["top_p"] = req.top_p
+    if req.max_tokens or req.max_completion_tokens:
+        body["max_output_tokens"] = req.max_tokens or req.max_completion_tokens
+    if req.reasoning_effort:
+        body["reasoning"] = {"effort": req.reasoning_effort}
+    return body
+
+
+def _canonical_to_anthropic(req: CanonicalChatRequest) -> dict[str, Any]:
+    system_parts: list[str] = []
+    messages: list[dict[str, Any]] = []
+    pending_tools: list[dict[str, Any]] = []
+    for msg in req.messages:
+        role = str(msg.get("role") or "user")
+        if role == "system":
+            system_parts.append(str(msg.get("content") or ""))
+            continue
+        if role == "tool":
+            pending_tools.append(
+                {
+                    "type": "tool_result",
+                    "tool_use_id": msg.get("tool_call_id") or "",
+                    "content": str(msg.get("content") or ""),
+                }
+            )
+            continue
+        if pending_tools:
+            messages.append({"role": "user", "content": pending_tools})
+            pending_tools = []
+        content: list[dict[str, Any]] = []
+        raw = msg.get("content")
+        if isinstance(raw, str) and raw:
+            content.append({"type": "text", "text": raw})
+        elif isinstance(raw, list):
+            for part in raw:
+                if isinstance(part, dict) and part.get("type") in ("text", "input_text"):
+                    content.append({"type": "text", "text": str(part.get("text") or "")})
+        if msg.get("reasoning_content"):
+            content.insert(0, {"type": "thinking", "thinking": str(msg.get("reasoning_content"))})
+        for tc in msg.get("tool_calls") or []:
+            fn = tc.get("function") or {}
+            args = fn.get("arguments") or "{}"
+            try:
+                parsed = json.loads(args) if isinstance(args, str) else args
+            except Exception:
+                parsed = {"raw": args}
+            content.append(
+                {
+                    "type": "tool_use",
+                    "id": tc.get("id") or f"toolu_{uuid.uuid4().hex[:12]}",
+                    "name": fn.get("name") or "",
+                    "input": parsed if isinstance(parsed, dict) else {"value": parsed},
+                }
+            )
+        if not content:
+            content = [{"type": "text", "text": ""}]
+        messages.append({"role": "assistant" if role == "assistant" else "user", "content": content})
+    if pending_tools:
+        messages.append({"role": "user", "content": pending_tools})
+    body: dict[str, Any] = {
+        "model": req.model,
+        "messages": messages,
+        "stream": True,
+        "max_tokens": int(req.max_tokens or req.max_completion_tokens or 4096),
+    }
+    if system_parts:
+        body["system"] = "\n\n".join(system_parts)
+    if req.tools:
+        tools = []
+        for t in req.tools:
+            fn = t.get("function") if isinstance(t.get("function"), dict) else t
+            tools.append(
+                {
+                    "name": fn.get("name") or t.get("name"),
+                    "description": fn.get("description") or t.get("description") or "",
+                    "input_schema": fn.get("parameters") or t.get("input_schema") or {"type": "object", "properties": {}},
+                }
+            )
+        body["tools"] = tools
+    if req.temperature is not None:
+        body["temperature"] = req.temperature
+    if req.top_p is not None:
+        body["top_p"] = req.top_p
+    if req.reasoning_effort and req.reasoning_effort not in ("none", "off"):
+        budget = {"low": 2048, "medium": 8192, "high": 16000, "max": 32000, "xhigh": 32000, "extra_high": 32000}.get(
+            str(req.reasoning_effort).lower(), 8192
+        )
+        body["thinking"] = {"type": "enabled", "budget_tokens": budget}
+    return body
+
+
+class APIConnectorPlugin(ProviderPlugin):
+    """APIConnector plugin that forwards the three standard LLM protocols."""
+
+    def get_config_model(self) -> type[BaseModel]:
+        return APIConnectorConfig
+
+    def get_http_profile(self) -> HttpClientProfile:
+        return HttpClientProfile(http2=True, connect_timeout=15.0, read_timeout=300.0)
+
+    def get_ui_schema(self) -> PluginUISchema:
+        return PluginUISchema(
+            auth_flows=[
+                AuthFlowSpec(
+                    id="api_key",
+                    label="API Key 接入",
+                    description="填写上游 Base URL、协议类型与 API Key，即可由 APIConnector 转发标准三大协议。",
+                    kind="form",
+                    fields=[
+                        FieldHint(name="alias", label="备注名称", placeholder="我的上游"),
+                        FieldHint(name="base_url", label="Base URL", required=True, placeholder="https://api.openai.com/v1"),
+                        FieldHint(
+                            name="protocol",
+                            label="协议类型",
+                            input_type="select",
+                            required=True,
+                            options=[
+                                {"label": "OpenAI Chat Completions", "value": "openai_chat"},
+                                {"label": "OpenAI Responses", "value": "openai_responses"},
+                                {"label": "Anthropic Messages", "value": "anthropic"},
+                            ],
+                        ),
+                        FieldHint(name="api_key", label="API Key", input_type="password", required=True),
+                    ],
+                )
+            ],
+            settings_sections=[
+                SettingsSectionSpec(
+                    id="defaults",
+                    title="默认上游",
+                    fields=[
+                        FieldHint(name="default_base_url", label="默认 Base URL", input_type="text"),
+                        FieldHint(
+                            name="default_protocol",
+                            label="默认协议",
+                            input_type="select",
+                            options=[
+                                {"label": "OpenAI Chat Completions", "value": "openai_chat"},
+                                {"label": "OpenAI Responses", "value": "openai_responses"},
+                                {"label": "Anthropic Messages", "value": "anthropic"},
+                            ],
+                        ),
+                    ],
+                )
+            ],
+            builtin_pages=[
+                BuiltinPageSpec(
+                    id="accounts",
+                    label="APIConnector 账号",
+                    title="APIConnector 标准协议上游",
+                    description="管理 OpenAI Chat、OpenAI Responses 与 Anthropic Messages 上游账号，并回传缓存读取/写入用量。",
+                    icon="plug",
+                    kind="accounts",
+                    show_in_sidebar=True,
+                    sidebar_order=10,
+                    show_health_card=True,
+                    show_region_filter=False,
+                )
+            ],
+        )
+
+    async def get_builtin_page_data(self, page_id: str, accounts: list[AccountContext]) -> BuiltinPagePayload:
+        return BuiltinPagePayload()
+
+    async def fetch_models(
+        self,
+        account: AccountContext | None,
+        *,
+        region: str = "default",
+        force: bool = False,
+    ) -> list[ModelDescriptor]:
+        if account is None or self.ctx is None:
+            return []
+        cfg = self.ctx.get_config()
+        protocol = _protocol_of(account, cfg)
+        url = _join(_base_of(account, cfg), "models")
+        try:
+            resp = await self.ctx.http_client.get(url, headers=_headers(account, protocol, stream=False))
+        except Exception:
+            return []
+        if resp.status_code != 200:
+            return []
+        raw = resp.json()
+        items = raw.get("data") if isinstance(raw, dict) else raw
+        out: list[ModelDescriptor] = []
+        for item in items if isinstance(items, list) else []:
+            if not isinstance(item, dict):
+                continue
+            mid = str(item.get("id") or item.get("name") or "")
+            if not mid:
+                continue
+            out.append(
+                ModelDescriptor(
+                    id=mid,
+                    display_name=str(item.get("display_name") or item.get("name") or mid),
+                    region=region,
+                    context_window=int(item["context_window"]) if item.get("context_window") else None,
+                    max_output_tokens=int(item["max_output_tokens"]) if item.get("max_output_tokens") else None,
+                    description=str(item.get("description") or ""),
+                    supports_tools=True,
+                    raw=item,
+                )
+            )
+        return out
+
+    async def prepare_request(self, account: AccountContext, req: CanonicalChatRequest) -> PreparedRequest:
+        cfg = self.ctx.get_config() if self.ctx else APIConnectorConfig()
+        protocol = _protocol_of(account, cfg)
+        base = _base_of(account, cfg)
+        if protocol == "openai_responses":
+            url = _join(base, "responses")
+            body = _canonical_to_responses(req)
+        elif protocol == "anthropic":
+            url = _join(base, "messages")
+            body = _canonical_to_anthropic(req)
+        else:
+            url = _join(base, "chat/completions")
+            body = _canonical_to_chat(req)
+        payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        return PreparedRequest(
+            url=url,
+            method="POST",
+            headers=_headers(account, protocol, stream=True),
+            body=payload,
+            model_id=req.model,
+            stream_state={"protocol": protocol},
+        )
+
+    def classify_error(
+        self,
+        *,
+        http_status: int,
+        body: bytes | str | dict[str, Any],
+        headers: dict[str, str] | None = None,
+        model_id: str | None = None,
+    ) -> UpstreamError:
+        text = body.decode("utf-8", errors="replace") if isinstance(body, bytes) else (
+            json.dumps(body, ensure_ascii=False) if isinstance(body, dict) else str(body)
+        )
+        if http_status in (401, 403):
+            return UpstreamError(UpstreamErrorKind.AUTH, text[:400], http_status=http_status, model_id=model_id)
+        if http_status == 402:
+            return UpstreamError(UpstreamErrorKind.HARD_CREDIT, text[:400], http_status=402, model_id=model_id)
+        if http_status == 429:
+            return UpstreamError(UpstreamErrorKind.SOFT_RATE, text[:400], http_status=429, model_id=model_id)
+        if http_status >= 500:
+            return UpstreamError(UpstreamErrorKind.SERVER, text[:400], http_status=http_status, model_id=model_id)
+        return UpstreamError(UpstreamErrorKind.CLIENT, text[:400], http_status=http_status or 400, model_id=model_id)
+
+    async def stream_chat(self, account: AccountContext, prepared: PreparedRequest) -> AsyncIterator[StreamEvent]:
+        assert self.ctx is not None
+        protocol = str((prepared.stream_state or {}).get("protocol") or "openai_chat")
+        last_usage: UsageData | None = None
+        async with self.ctx.http_client.stream(
+            prepared.method, prepared.url, headers=prepared.headers, content=prepared.body
+        ) as resp:
+            if resp.status_code != 200:
+                raw = await resp.aread()
+                raise self.classify_error(http_status=resp.status_code, body=raw, model_id=prepared.model_id)
+            event_name = ""
+            async for raw_line in resp.aiter_lines():
+                line = raw_line.strip()
+                if not line:
+                    event_name = ""
+                    continue
+                if line.startswith("event:"):
+                    event_name = line[6:].strip()
+                    continue
+                if not line.startswith("data:"):
+                    continue
+                data_str = line[5:].strip()
+                if data_str == "[DONE]":
+                    break
+                try:
+                    chunk = json.loads(data_str)
+                except ValueError:
+                    continue
+                if not isinstance(chunk, dict):
+                    continue
+                if chunk.get("error") or event_name in ("error", "response.failed"):
+                    raise self.classify_error(http_status=200, body=chunk, model_id=prepared.model_id)
+                usage = parse_peer_usage(chunk.get("usage") or (chunk.get("response") or {}).get("usage") or chunk.get("message", {}).get("usage"))
+                if usage is not None:
+                    last_usage = usage
+                if protocol == "anthropic":
+                    async for ev in self._anthropic_events(chunk, event_name, last_usage):
+                        yield ev
+                    continue
+                if protocol == "openai_responses":
+                    async for ev in self._responses_events(chunk, event_name, last_usage):
+                        yield ev
+                    continue
+                for ch in chunk.get("choices") or []:
+                    if not isinstance(ch, dict):
+                        continue
+                    delta = ch.get("delta") or ch.get("message") or {}
+                    yield StreamEvent(
+                        kind=StreamEventKind.DELTA,
+                        content=delta.get("content"),
+                        reasoning_content=delta.get("reasoning_content"),
+                        tool_calls=delta.get("tool_calls"),
+                        finish_reason=ch.get("finish_reason"),
+                        usage=last_usage,
+                    )
+        yield StreamEvent(kind=StreamEventKind.FINISH, finish_reason="stop", usage=last_usage)
+        yield StreamEvent(kind=StreamEventKind.DONE)
+
+    async def _anthropic_events(
+        self, chunk: dict[str, Any], event_name: str, usage: UsageData | None
+    ) -> AsyncIterator[StreamEvent]:
+        etype = str(chunk.get("type") or event_name)
+        if etype == "content_block_delta":
+            delta = chunk.get("delta") or {}
+            if delta.get("type") == "thinking_delta":
+                yield StreamEvent(kind=StreamEventKind.DELTA, reasoning_content=delta.get("thinking"), usage=usage)
+            elif delta.get("type") == "text_delta":
+                yield StreamEvent(kind=StreamEventKind.DELTA, content=delta.get("text"), usage=usage)
+            elif delta.get("type") == "input_json_delta":
+                yield StreamEvent(
+                    kind=StreamEventKind.DELTA,
+                    tool_calls=[{"index": int(chunk.get("index") or 0), "function": {"arguments": delta.get("partial_json") or ""}}],
+                    usage=usage,
+                )
+        elif etype == "content_block_start":
+            block = chunk.get("content_block") or {}
+            if block.get("type") == "tool_use":
+                yield StreamEvent(
+                    kind=StreamEventKind.DELTA,
+                    tool_calls=[
+                        {
+                            "index": int(chunk.get("index") or 0),
+                            "id": block.get("id"),
+                            "type": "function",
+                            "function": {"name": block.get("name") or "", "arguments": ""},
+                        }
+                    ],
+                    usage=usage,
+                )
+        elif etype == "message_delta":
+            stop = ((chunk.get("delta") or {}).get("stop_reason")) or None
+            mapped = {"end_turn": "stop", "max_tokens": "length", "tool_use": "tool_calls"}.get(str(stop or ""), stop)
+            yield StreamEvent(kind=StreamEventKind.DELTA, finish_reason=mapped, usage=usage)
+
+    async def _responses_events(
+        self, chunk: dict[str, Any], event_name: str, usage: UsageData | None
+    ) -> AsyncIterator[StreamEvent]:
+        etype = str(chunk.get("type") or event_name)
+        if etype == "response.output_text.delta":
+            yield StreamEvent(kind=StreamEventKind.DELTA, content=chunk.get("delta"), usage=usage)
+        elif etype in ("response.reasoning_summary_text.delta", "response.reasoning_text.delta"):
+            yield StreamEvent(kind=StreamEventKind.DELTA, reasoning_content=chunk.get("delta"), usage=usage)
+        elif etype == "response.output_item.added":
+            item = chunk.get("item") or {}
+            if item.get("type") == "function_call":
+                yield StreamEvent(
+                    kind=StreamEventKind.DELTA,
+                    tool_calls=[
+                        {
+                            "index": int(chunk.get("output_index") or 0),
+                            "id": item.get("call_id") or item.get("id"),
+                            "type": "function",
+                            "function": {"name": item.get("name") or "", "arguments": item.get("arguments") or ""},
+                        }
+                    ],
+                    usage=usage,
+                )
+        elif etype == "response.function_call_arguments.delta":
+            yield StreamEvent(
+                kind=StreamEventKind.DELTA,
+                tool_calls=[{"index": int(chunk.get("output_index") or 0), "function": {"arguments": chunk.get("delta") or ""}}],
+                usage=usage,
+            )
+        elif etype in ("response.completed", "response.incomplete"):
+            yield StreamEvent(kind=StreamEventKind.FINISH, finish_reason="stop", usage=usage)
+
+    async def start_auth_flow(
+        self,
+        flow_id: str,
+        params: dict[str, Any],
+        *,
+        region: str = "default",
+        target_account: AccountContext | None = None,
+    ) -> AuthFlowSession:
+        import time
+
+        cfg = self.ctx.get_config() if self.ctx else APIConnectorConfig()
+        api_key = str(params.get("api_key") or "").strip()
+        base_url = str(params.get("base_url") or cfg.default_base_url).strip()
+        protocol = str(params.get("protocol") or cfg.default_protocol).strip()
+        if not api_key or not base_url:
+            raise ValueError("需要 Base URL 与 API Key")
+        if protocol not in _PROTOCOLS:
+            raise ValueError("协议类型必须是 openai_chat / openai_responses / anthropic")
+        bundle = ImportedAccountBundle(
+            region=region,
+            alias=str(params.get("alias") or protocol),
+            kind="pat",
+            secrets={"api_key": api_key, "base_url": base_url, "protocol": protocol},
+            state={"protocol": protocol, "base_url": base_url},
+        )
+        now = time.time()
+        return AuthFlowSession(
+            session_id=str(uuid.uuid4()),
+            plugin_id=self.manifest.id,
+            flow_id=flow_id,
+            region=region,
+            target_account_id=target_account.id if target_account else None,
+            status="pending",
+            message="正在保存 APIConnector 账号...",
+            created_at=now,
+            expires_at=now + 60,
+            metadata={"bundle": bundle.model_dump(mode="json")},
+        )
+
+    async def poll_auth_flow(self, session: AuthFlowSession) -> AuthFlowPollResult:
+        bundle_raw = session.metadata.get("bundle")
+        if isinstance(bundle_raw, dict):
+            return AuthFlowPollResult(
+                status="completed",
+                message="APIConnector 账号已添加",
+                account_bundle=ImportedAccountBundle.model_validate(bundle_raw),
+                reauth_account_id=session.target_account_id,
+            )
+        return AuthFlowPollResult(status="error", message="缺少账号载荷")

@@ -1,0 +1,15 @@
+[plugin]
+id = "apiconnector"
+name = "APIConnector"
+version = "1.0.0"
+sdk_version = ">=1.0,<2.0"
+author = "Kanadroute"
+description = "APIConnector 标准协议转发插件：接入兼容 OpenAI Chat Completions、OpenAI Responses 与 Anthropic Messages 的上游，并回传缓存读取/写入等用量字段。"
+entry_point = "apiconnector_plugin.plugin:APIConnectorPlugin"
+python_package_dir = "src"
+capabilities = ["chat", "streaming", "tools", "reasoning", "vision", "pat"]
+dependencies = []
+regions = ["default"]
+failover_default = true
+pool_strategy_default = "weighted"
+icon = "icon.svg"
