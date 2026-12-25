@@ -57,6 +57,28 @@ def _api_key(account: AccountContext) -> str:
     return str(account.secrets.get("api_key") or account.secrets.get("token") or "")
 
 
+def _split_models(raw: Any) -> list[str]:
+    if isinstance(raw, list):
+        values = [str(x).strip() for x in raw]
+    else:
+        text = str(raw or "")
+        values = [part.strip() for part in text.replace(",", "\n").splitlines()]
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in values:
+        if item and item not in seen:
+            seen.add(item)
+            out.append(item)
+    return out
+
+
+def _custom_models_of(account: AccountContext, cfg: APIConnectorConfig) -> list[str]:
+    models = _split_models(account.secrets.get("models") or account.state.get("models"))
+    if models:
+        return models
+    return _split_models(cfg.custom_models)
+
+
 def _headers(account: AccountContext, protocol: str, *, stream: bool) -> dict[str, str]:
     key = _api_key(account)
     headers = {"Content-Type": "application/json", "Accept": "text/event-stream" if stream else "application/json"}
@@ -274,6 +296,13 @@ class APIConnectorPlugin(ProviderPlugin):
                             ],
                         ),
                         FieldHint(name="api_key", label="API Key", input_type="password", required=True),
+                        FieldHint(
+                            name="models",
+                            label="自定义模型列表",
+                            input_type="textarea",
+                            placeholder="上游没有 /models 时填写，每行一个模型 ID",
+                            description="若上游提供 /models 会优先使用远端目录；失败或为空时回退到这里。",
+                        ),
                     ],
                 )
             ],
@@ -292,6 +321,12 @@ class APIConnectorPlugin(ProviderPlugin):
                                 {"label": "OpenAI Responses", "value": "openai_responses"},
                                 {"label": "Anthropic Messages", "value": "anthropic"},
                             ],
+                        ),
+                        FieldHint(
+                            name="custom_models",
+                            label="自定义模型列表",
+                            input_type="tags",
+                            description="上游没有 /models 时的全局回退模型 ID。",
                         ),
                     ],
                 )
@@ -327,34 +362,38 @@ class APIConnectorPlugin(ProviderPlugin):
         cfg = self.ctx.get_config()
         protocol = _protocol_of(account, cfg)
         url = _join(_base_of(account, cfg), "models")
+        out: list[ModelDescriptor] = []
         try:
             resp = await self.ctx.http_client.get(url, headers=_headers(account, protocol, stream=False))
+            if resp.status_code == 200:
+                raw = resp.json()
+                items = raw.get("data") if isinstance(raw, dict) else raw
+                for item in items if isinstance(items, list) else []:
+                    if not isinstance(item, dict):
+                        continue
+                    mid = str(item.get("id") or item.get("name") or "")
+                    if not mid:
+                        continue
+                    out.append(
+                        ModelDescriptor(
+                            id=mid,
+                            display_name=str(item.get("display_name") or item.get("name") or mid),
+                            region=region,
+                            context_window=int(item["context_window"]) if item.get("context_window") else None,
+                            max_output_tokens=int(item["max_output_tokens"]) if item.get("max_output_tokens") else None,
+                            description=str(item.get("description") or ""),
+                            supports_tools=True,
+                            raw=item,
+                        )
+                    )
         except Exception:
-            return []
-        if resp.status_code != 200:
-            return []
-        raw = resp.json()
-        items = raw.get("data") if isinstance(raw, dict) else raw
-        out: list[ModelDescriptor] = []
-        for item in items if isinstance(items, list) else []:
-            if not isinstance(item, dict):
-                continue
-            mid = str(item.get("id") or item.get("name") or "")
-            if not mid:
-                continue
-            out.append(
-                ModelDescriptor(
-                    id=mid,
-                    display_name=str(item.get("display_name") or item.get("name") or mid),
-                    region=region,
-                    context_window=int(item["context_window"]) if item.get("context_window") else None,
-                    max_output_tokens=int(item["max_output_tokens"]) if item.get("max_output_tokens") else None,
-                    description=str(item.get("description") or ""),
-                    supports_tools=True,
-                    raw=item,
-                )
-            )
-        return out
+            out = []
+        if out:
+            return out
+        return [
+            ModelDescriptor(id=mid, display_name=mid, region=region, supports_tools=True)
+            for mid in _custom_models_of(account, cfg)
+        ]
 
     async def prepare_request(self, account: AccountContext, req: CanonicalChatRequest) -> PreparedRequest:
         cfg = self.ctx.get_config() if self.ctx else APIConnectorConfig()
@@ -540,6 +579,7 @@ class APIConnectorPlugin(ProviderPlugin):
         api_key = str(params.get("api_key") or "").strip()
         base_url = str(params.get("base_url") or cfg.default_base_url).strip()
         protocol = str(params.get("protocol") or cfg.default_protocol).strip()
+        models = _split_models(params.get("models"))
         if not api_key or not base_url:
             raise ValueError("需要 Base URL 与 API Key")
         if protocol not in _PROTOCOLS:
@@ -548,8 +588,8 @@ class APIConnectorPlugin(ProviderPlugin):
             region=region,
             alias=str(params.get("alias") or protocol),
             kind="pat",
-            secrets={"api_key": api_key, "base_url": base_url, "protocol": protocol},
-            state={"protocol": protocol, "base_url": base_url},
+            secrets={"api_key": api_key, "base_url": base_url, "protocol": protocol, "models": models},
+            state={"protocol": protocol, "base_url": base_url, "models": models},
         )
         now = time.time()
         return AuthFlowSession(
