@@ -13,5 +13,5 @@ class APIConnectorConfig(BaseModel):
     )
     custom_models: list[str] = Field(
         default_factory=list,
-        description="上游没有 /models 时使用的自定义模型列表",
+        description="手动配置的全局模型列表，不会自动从上游导入",
     )

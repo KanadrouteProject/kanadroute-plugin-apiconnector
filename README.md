@@ -7,7 +7,7 @@ APIConnector 把兼容 **OpenAI Chat Completions**、**OpenAI Responses** 或 **
 ## 能力概览
 
 - 账号保存 API Key、Base URL 与协议类型
-- 动态拉取 `/v1/models`（若上游提供）
+- 模型需手动填写，或在账号页点击「从上游获取」后勾选添加；不会自动嗅探并导入 `/models`
 - 回传 prompt/completion/total、缓存读取、缓存写入与 reasoning tokens
 
 ## 安装

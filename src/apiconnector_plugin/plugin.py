@@ -12,6 +12,8 @@ from kanadroute_sdk import (
     AccountContext,
     AuthFlowPollResult,
     AuthFlowSession,
+    AccountActionSpec,
+    ActionResult,
     AuthFlowSpec,
     BuiltinPagePayload,
     BuiltinPageSpec,
@@ -72,11 +74,14 @@ def _split_models(raw: Any) -> list[str]:
     return out
 
 
-def _custom_models_of(account: AccountContext, cfg: APIConnectorConfig) -> list[str]:
-    models = _split_models(account.secrets.get("models") or account.state.get("models"))
-    if models:
-        return models
-    return _split_models(cfg.custom_models)
+def _added_models_of(account: AccountContext, cfg: APIConnectorConfig) -> list[str]:
+    """Return only models the user has explicitly added. Never sniff upstream here."""
+    account_models = _split_models(account.secrets.get("models") or account.state.get("models"))
+    return _split_models([*account_models, *cfg.custom_models])
+
+
+def _descriptors_for(models: list[str], region: str) -> list[ModelDescriptor]:
+    return [ModelDescriptor(id=mid, display_name=mid, region=region, supports_tools=True) for mid in models]
 
 
 def _headers(account: AccountContext, protocol: str, *, stream: bool) -> dict[str, str]:
@@ -300,8 +305,8 @@ class APIConnectorPlugin(ProviderPlugin):
                             name="models",
                             label="自定义模型列表",
                             input_type="textarea",
-                            placeholder="上游没有 /models 时填写，每行一个模型 ID",
-                            description="若上游提供 /models 会优先使用远端目录；失败或为空时回退到这里。",
+                            placeholder="每行一个模型 ID，保存后才会进入目录",
+                            description="仅手动填写的模型会进入目录。需要上游目录时，请在账号页点击「从上游获取」后再勾选添加。",
                         ),
                     ],
                 )
@@ -326,7 +331,7 @@ class APIConnectorPlugin(ProviderPlugin):
                             name="custom_models",
                             label="自定义模型列表",
                             input_type="tags",
-                            description="上游没有 /models 时的全局回退模型 ID。",
+                            description="手动配置的全局模型 ID。不会自动从上游 /models 导入。",
                         ),
                     ],
                 )
@@ -336,64 +341,134 @@ class APIConnectorPlugin(ProviderPlugin):
                     id="accounts",
                     label="APIConnector 账号",
                     title="APIConnector 标准协议上游",
-                    description="管理 OpenAI Chat、OpenAI Responses 与 Anthropic Messages 上游账号，并回传缓存读取/写入用量。",
+                    description="管理 OpenAI Chat、OpenAI Responses 与 Anthropic Messages 上游账号。模型需手动添加，或点击「从上游获取」后再勾选导入。",
                     icon="plug",
                     kind="accounts",
                     show_in_sidebar=True,
                     sidebar_order=10,
                     show_health_card=True,
                     show_region_filter=False,
+                    inline_actions=["fetch_upstream"],
+                    banner="APIConnector 不会自动嗅探上游 /models。请手动填写模型，或点击「从上游获取」后勾选添加。",
                 )
+            ],
+            account_actions=[
+                AccountActionSpec(
+                    id="fetch_upstream",
+                    label="从上游获取",
+                    description="主动请求上游 /models，列出结果后由用户勾选添加，不会自动导入。",
+                    variant="outline",
+                    supports_single=True,
+                    supports_batch=False,
+                ),
+                AccountActionSpec(
+                    id="add_models",
+                    label="添加所选模型",
+                    description="把勾选的上游模型写入该账号的已添加列表。",
+                    variant="default",
+                    supports_single=True,
+                    supports_batch=False,
+                ),
             ],
         )
 
     async def get_builtin_page_data(self, page_id: str, accounts: list[AccountContext]) -> BuiltinPagePayload:
-        return BuiltinPagePayload()
+        cfg = self.ctx.get_config() if self.ctx else APIConnectorConfig()
+        extras: dict[str, dict[str, Any]] = {}
+        for acc in accounts:
+            extras[acc.id] = {"added_models": len(_added_models_of(acc, cfg))}
+        return BuiltinPagePayload(row_extras=extras)
 
     async def fetch_models(
         self,
         account: AccountContext | None,
         *,
         region: str = "default",
-        force: bool = False,
+        force: bool = False,  # noqa: ARG002
     ) -> list[ModelDescriptor]:
-        if account is None or self.ctx is None:
+        """Catalog sync only sees models the user has already added."""
+        if account is None:
             return []
+        cfg = self.ctx.get_config() if self.ctx else APIConnectorConfig()
+        return _descriptors_for(_added_models_of(account, cfg), region)
+
+    async def _fetch_upstream_models(self, account: AccountContext) -> list[dict[str, Any]]:
+        if self.ctx is None:
+            raise RuntimeError("插件尚未加载")
         cfg = self.ctx.get_config()
         protocol = _protocol_of(account, cfg)
         url = _join(_base_of(account, cfg), "models")
-        out: list[ModelDescriptor] = []
         try:
             resp = await self.ctx.http_client.get(url, headers=_headers(account, protocol, stream=False))
-            if resp.status_code == 200:
-                raw = resp.json()
-                items = raw.get("data") if isinstance(raw, dict) else raw
-                for item in items if isinstance(items, list) else []:
-                    if not isinstance(item, dict):
-                        continue
-                    mid = str(item.get("id") or item.get("name") or "")
-                    if not mid:
-                        continue
-                    out.append(
-                        ModelDescriptor(
-                            id=mid,
-                            display_name=str(item.get("display_name") or item.get("name") or mid),
-                            region=region,
-                            context_window=int(item["context_window"]) if item.get("context_window") else None,
-                            max_output_tokens=int(item["max_output_tokens"]) if item.get("max_output_tokens") else None,
-                            description=str(item.get("description") or ""),
-                            supports_tools=True,
-                            raw=item,
-                        )
-                    )
-        except Exception:
-            out = []
-        if out:
-            return out
-        return [
-            ModelDescriptor(id=mid, display_name=mid, region=region, supports_tools=True)
-            for mid in _custom_models_of(account, cfg)
-        ]
+        except Exception as exc:
+            raise RuntimeError(f"从上游获取模型失败：{exc}") from exc
+        if resp.status_code != 200:
+            raise RuntimeError(f"从上游获取模型失败：HTTP {resp.status_code}")
+        try:
+            raw = resp.json()
+        except Exception as exc:
+            raise RuntimeError(f"从上游获取模型失败：响应不是 JSON（{exc}）") from exc
+        items = raw.get("data") if isinstance(raw, dict) else raw
+        if not isinstance(items, list):
+            raise RuntimeError("从上游获取模型失败：响应中没有模型列表")
+        out: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            mid = str(item.get("id") or item.get("name") or "").strip()
+            if not mid or mid in seen:
+                continue
+            seen.add(mid)
+            out.append(
+                {
+                    "id": mid,
+                    "display_name": str(item.get("display_name") or item.get("name") or mid),
+                    "description": str(item.get("description") or ""),
+                }
+            )
+        if not out:
+            raise RuntimeError("从上游获取模型失败：上游返回了空列表")
+        return out
+
+    async def execute_action(
+        self,
+        action_id: str,
+        account: AccountContext | None,
+        params: dict[str, Any],
+    ) -> ActionResult:
+        if account is None:
+            return ActionResult(ok=False, message="需要指定账号")
+        if action_id == "fetch_upstream":
+            try:
+                models = await self._fetch_upstream_models(account)
+            except Exception as exc:
+                return ActionResult(ok=False, status="error", message=str(exc))
+            added = set(_added_models_of(account, self.ctx.get_config() if self.ctx else APIConnectorConfig()))
+            for item in models:
+                item["already_added"] = item["id"] in added
+            return ActionResult(
+                ok=True,
+                message=f"已从上游获取 {len(models)} 个模型，请勾选后添加",
+                data={"models": models},
+            )
+        if action_id == "add_models":
+            selected = _split_models(params.get("models"))
+            if not selected:
+                return ActionResult(ok=False, message="请先勾选要添加的模型")
+            current = _split_models(account.secrets.get("models") or account.state.get("models"))
+            merged = _split_models([*current, *selected])
+            if self.ctx is not None:
+                secrets = dict(account.secrets)
+                secrets["models"] = merged
+                await self.ctx.save_account_secrets(account.id, secrets)
+            return ActionResult(
+                ok=True,
+                message=f"已添加 {len(selected)} 个模型",
+                data={"models": merged},
+                state_patch={"models": merged},
+            )
+        return ActionResult(ok=False, message=f"未知动作: {action_id}")
 
     async def prepare_request(self, account: AccountContext, req: CanonicalChatRequest) -> PreparedRequest:
         cfg = self.ctx.get_config() if self.ctx else APIConnectorConfig()
