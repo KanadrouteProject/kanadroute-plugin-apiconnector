@@ -38,3 +38,7 @@ uv run kanadroute plugin pack . -o dist/apiconnector-1.0.0.zip
 4. 请求用量会回传缓存读取、缓存写入与 reasoning tokens。
 
 主项目与开发文档见 [KanadrouteProject/Kanadroute](https://github.com/KanadrouteProject/Kanadroute)。
+
+## 开源协议
+
+本插件采用 **GNU Affero General Public License v3.0 (AGPL-3.0)** 开源，详见 [LICENSE](LICENSE)。
