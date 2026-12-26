@@ -9,11 +9,13 @@ from typing import Any
 from urllib.parse import urljoin
 
 from kanadroute_sdk import (
+    AccountActionSpec,
     AccountContext,
+    ActionFollowUp,
+    ActionFollowUpOption,
+    ActionResult,
     AuthFlowPollResult,
     AuthFlowSession,
-    AccountActionSpec,
-    ActionResult,
     AuthFlowSpec,
     BuiltinPagePayload,
     BuiltinPageSpec,
@@ -368,6 +370,7 @@ class APIConnectorPlugin(ProviderPlugin):
                     variant="default",
                     supports_single=True,
                     supports_batch=False,
+                    hidden=True,
                 ),
             ],
         )
@@ -451,6 +454,31 @@ class APIConnectorPlugin(ProviderPlugin):
                 ok=True,
                 message=f"已从上游获取 {len(models)} 个模型，请勾选后添加",
                 data={"models": models},
+                follow_up=ActionFollowUp(
+                    kind="multi_select",
+                    title="从上游获取",
+                    description="勾选后才会加入目录，不会自动导入全部结果。",
+                    submit_action_id="add_models",
+                    submit_label="添加所选",
+                    submit_field="models",
+                    select_all_label="全选可添加",
+                    empty_title="没有可添加的模型",
+                    empty_description="上游没有返回模型列表。",
+                    options=[
+                        ActionFollowUpOption(
+                            value=m["id"],
+                            label=m["id"],
+                            description=(
+                                m.get("description")
+                                or (m.get("display_name") if m.get("display_name") != m["id"] else "")
+                                or ""
+                            ),
+                            disabled=bool(m.get("already_added")),
+                            badge="已添加" if m.get("already_added") else None,
+                        )
+                        for m in models
+                    ],
+                ),
             )
         if action_id == "add_models":
             selected = _split_models(params.get("models"))
@@ -467,6 +495,7 @@ class APIConnectorPlugin(ProviderPlugin):
                 message=f"已添加 {len(selected)} 个模型",
                 data={"models": merged},
                 state_patch={"models": merged},
+                refresh_models=True,
             )
         return ActionResult(ok=False, message=f"未知动作: {action_id}")
 
