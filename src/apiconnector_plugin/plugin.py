@@ -20,6 +20,8 @@ from kanadroute_sdk import (
     BuiltinPagePayload,
     BuiltinPageSpec,
     CanonicalChatRequest,
+    CredentialImportFormat,
+    ExportedCredentialFile,
     FieldHint,
     HttpClientProfile,
     ImportedAccountBundle,
@@ -34,6 +36,7 @@ from kanadroute_sdk import (
     UpstreamError,
     UpstreamErrorKind,
     UsageData,
+    extract_import_json_documents,
 )
 from pydantic import BaseModel
 
@@ -288,6 +291,7 @@ class APIConnectorPlugin(ProviderPlugin):
                     label="API Key 接入",
                     description="填写上游 Base URL、协议类型与 API Key，即可由 APIConnector 转发标准三大协议。",
                     kind="form",
+                    supports_reauth=True,
                     fields=[
                         FieldHint(name="alias", label="备注名称", placeholder="我的上游"),
                         FieldHint(name="base_url", label="Base URL", required=True, placeholder="https://api.openai.com/v1"),
@@ -313,6 +317,22 @@ class APIConnectorPlugin(ProviderPlugin):
                     ],
                 )
             ],
+            import_formats=[
+                CredentialImportFormat(
+                    id="apiconnector_json",
+                    label="导入 APIConnector 凭据 JSON",
+                    description="支持上传单个或多个导出的 APIConnector 账号 JSON，或直接粘贴 JSON 内容，支持批量导入与单账号凭据替换。",
+                    input_mode="file_or_paste",
+                    content_format="json",
+                    accept=".json",
+                    multiple=True,
+                    supports_reauth=True,
+                    regions=["default"],
+                    placeholder='{"type": "apiconnector-auth", "accounts": [{"alias": "...", "base_url": "https://api.openai.com/v1", "protocol": "openai_chat", "api_key": "sk-..."}]}',
+                    example='{\n  "type": "apiconnector-auth",\n  "version": 1,\n  "accounts": [\n    {\n      "alias": "我的上游",\n      "base_url": "https://api.openai.com/v1",\n      "protocol": "openai_chat",\n      "api_key": "sk-your-key",\n      "models": ["gpt-4o-mini"]\n    }\n  ]\n}',
+                )
+            ],
+            supports_export=True,
             settings_sections=[
                 SettingsSectionSpec(
                     id="defaults",
@@ -719,3 +739,72 @@ class APIConnectorPlugin(ProviderPlugin):
                 reauth_account_id=session.target_account_id,
             )
         return AuthFlowPollResult(status="error", message="缺少账号载荷")
+
+    async def import_account(self, format_id: str, payload: dict[str, Any]) -> list[ImportedAccountBundle]:
+        if format_id != "apiconnector_json":
+            raise NotImplementedError(f"不支持的 APIConnector 导入格式：{format_id}")
+        raw_docs = extract_import_json_documents(payload)
+        items: list[dict[str, Any]] = []
+        for doc in raw_docs:
+            if isinstance(doc, list):
+                items.extend(x for x in doc if isinstance(x, dict))
+            elif isinstance(doc, dict) and isinstance(doc.get("accounts"), list):
+                items.extend(x for x in doc["accounts"] if isinstance(x, dict))
+            elif isinstance(doc, dict):
+                items.append(doc)
+        if not items:
+            raise ValueError("未在导入内容中找到有效的 APIConnector 账号对象")
+
+        cfg = self.ctx.get_config() if self.ctx else APIConnectorConfig()
+        bundles: list[ImportedAccountBundle] = []
+        for item in items:
+            sec = item.get("secrets") if isinstance(item.get("secrets"), dict) else {}
+            st = item.get("state") if isinstance(item.get("state"), dict) else {}
+            api_key = str(item.get("api_key") or sec.get("api_key") or "").strip()
+            base_url = str(item.get("base_url") or sec.get("base_url") or st.get("base_url") or cfg.default_base_url).strip()
+            protocol = str(item.get("protocol") or sec.get("protocol") or st.get("protocol") or cfg.default_protocol).strip()
+            if not api_key or not base_url:
+                raise ValueError("APIConnector 凭据缺少有效的 base_url 或 api_key")
+            if protocol not in _PROTOCOLS:
+                raise ValueError("协议类型必须是 openai_chat / openai_responses / anthropic")
+            models_raw = item.get("models")
+            if models_raw is None:
+                models_raw = sec.get("models") if sec.get("models") is not None else st.get("models")
+            models = _split_models(models_raw)
+            ext_uid = str(item.get("external_uid") or item.get("id") or "").strip() or None
+            bundles.append(
+                ImportedAccountBundle(
+                    external_uid=ext_uid,
+                    region="default",
+                    alias=str(item.get("alias") or item.get("name") or protocol),
+                    kind="pat",
+                    enabled=bool(item.get("enabled", True)),
+                    concurrency_limit=int(item.get("concurrency_limit") or 0),
+                    secrets={"api_key": api_key, "base_url": base_url, "protocol": protocol, "models": models},
+                    state={"protocol": protocol, "base_url": base_url, "models": models},
+                )
+            )
+        return bundles
+
+    async def export_account(self, account: AccountContext) -> ExportedCredentialFile:
+        cfg = self.ctx.get_config() if self.ctx else APIConnectorConfig()
+        doc = {
+            "type": "apiconnector-auth",
+            "version": 1,
+            "accounts": [
+                {
+                    "id": account.external_uid or account.id,
+                    "alias": account.alias,
+                    "base_url": _base_of(account, cfg),
+                    "protocol": _protocol_of(account, cfg),
+                    "api_key": _api_key(account),
+                    "models": _added_models_of(account, cfg),
+                    "enabled": account.enabled,
+                    "concurrency_limit": account.concurrency_limit,
+                }
+            ],
+        }
+        return ExportedCredentialFile(
+            filename=f"apiconnector-{account.id[:8]}.json",
+            content=json.dumps(doc, ensure_ascii=False, indent=2).encode("utf-8"),
+        )
